@@ -3,7 +3,7 @@ import os
 from src.core.gf_interaction import GfInteraction
 from src.core.input_config import input_option
 
-version = "v1.3.2"
+version = "v1.3.3"
 # 不需要修改version, Github Action打包会自动修改
 
 config = {
@@ -47,7 +47,7 @@ config = {
             "github": "https://github.com/alicejump/ok-gf2",
             "discord": "https://discord.gg/vVyCatEBgA",
             "sponsor": "https://www.paypal.com/ncp/payment/JWQBH7JZKNGCQ",
-            "qq_group": "https://qm.qq.com/q/NcWHQU6q8k",
+            "qq_group": "https://qm.qq.com/q/oKHdK7P8lO",
             "faq": "https://github.com/alicejump/ok-gf2",
         },
         "zh_CN": {
