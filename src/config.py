@@ -3,7 +3,7 @@ import os
 from src.core.gf_interaction import GfInteraction
 from src.core.input_config import input_option
 
-version = "v1.3.4"
+version = "v1.3.5"
 # 不需要修改version, Github Action打包会自动修改
 
 config = {
@@ -72,8 +72,8 @@ config = {
         ["src.tasks.WeeklyTask", "WeeklyTask"],
         ["src.tasks.ClearMapTask", "ClearMapTask"],
         ["src.tasks.TestStartGame", "TestStartGame"],
-        ["src.tasks.TestTask", "TestTask"],
-        ["ok", "DiagnosisTask"],
+        ["src.tasks.TestTask", "TestTask"],  # 旧计划的 -t 5 占位，禁止复用
+        ["src.tasks.DiagnosisTask", "DiagnosisTask"],
     ],
     "trigger_tasks": [  # 循环触发的任务
         ["src.tasks.TemplateMonitorTask", "TemplateMonitorTask"],

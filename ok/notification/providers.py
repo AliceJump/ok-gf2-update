@@ -1,6 +1,9 @@
 import io
 import hashlib
 import base64
+import smtplib
+import ssl
+from email.message import EmailMessage
 
 import cv2
 import requests
@@ -24,6 +27,48 @@ def _png_bytes(frame):
 
 def _content(title, message):
     return f'{title}\n{message}' if title else message
+
+
+class BarkProvider:
+    """Bark HTTP API provider for text notifications."""
+
+    def send(self, server_url, device_key, title, message, images=None,
+             group='', sound='', level='active', archive='App Default', icon='', url=''):
+        # Images are deliberately not uploaded to Bark or an image hosting service.
+        server_url = server_url.strip().rstrip('/')
+        payload = {
+            'device_key': device_key.strip(),
+            'title': title,
+            'body': message,
+            'level': level,
+            'group': group,
+            'icon': icon,
+            'sound': sound,
+            'url': url,
+        }
+        if archive != 'App Default':
+            payload['isArchive'] = '1' if archive == 'Save' else '0'
+        try:
+            response = requests.post(
+                f'{server_url}/push', json=payload, timeout=(2, 2), allow_redirects=False)
+            if not 200 <= response.status_code < 300:
+                logger.warning(f'Bark notification failed (HTTP {response.status_code})')
+                return False
+            result = response.json()
+            if not isinstance(result, dict) or result.get('code') != 200:
+                logger.warning('Bark notification rejected by the server')
+                return False
+            return True
+        except requests.Timeout:
+            logger.warning('Bark notification timed out')
+        except requests.ConnectionError:
+            logger.warning('Bark notification connection failed')
+        except ValueError:
+            logger.warning('Bark notification response is not valid JSON')
+        except Exception as error:
+            # HTTP exception text can contain URLs, credentials or response bodies.
+            logger.warning(f'Bark notification failed ({type(error).__name__})')
+        return False
 
 
 class DiscordProvider:
@@ -160,3 +205,107 @@ class QQBotProvider:
         except Exception as e:
             logger.error('QQ Bot notification failed', e)
             return False
+
+
+class PushPlusProvider:
+    """PushPlus (pushplus.plus) message push provider."""
+
+    URL = 'https://www.pushplus.plus/send'
+
+    def send(self, token, topic, title, message, images=None):
+        token = str(token or '').strip()
+        topic = str(topic or '').strip()
+        if not token:
+            logger.warning('PushPlus notification is enabled but its token is empty')
+            return False
+        text = str(message or '')
+        if images:
+            suffix = f'[{len(images)} image(s) attached]'
+            text = f'{text}\n{suffix}' if text else suffix
+        payload = {
+            'token': token,
+            'title': str(title or ''),
+            'content': text or str(title or ''),
+            'template': 'txt',
+        }
+        if topic:
+            payload['topic'] = topic
+        try:
+            response = requests.post(self.URL, json=payload, timeout=30)
+            response.raise_for_status()
+            data = response.json()
+            if data.get('code') != 200:
+                raise RuntimeError(data.get('msg', response.text))
+            return True
+        except Exception as e:
+            logger.error('PushPlus notification failed', e)
+            return False
+
+
+class SmtpProvider:
+    """SMTP email notification provider using Python stdlib."""
+
+    def __init__(self, host, port, username, password, use_tls,
+                 default_sender, default_recipient):
+        self.host = str(host or '').strip()
+        self.port = int(port or 587)
+        self.username = str(username or '').strip()
+        self.password = str(password or '').strip()
+        self.use_tls = bool(use_tls)
+        self.default_sender = str(default_sender or '').strip()
+        self.default_recipient = str(default_recipient or '').strip()
+
+    def send(self, webhook, title, message, images, sender=None, sender_icon=None):
+        # webhook and sender_icon are ignored for SMTP.
+        if not self.host or not self.default_sender or not self.default_recipient:
+            logger.warning('SMTP notification enabled but host/sender/recipient not configured')
+            return False
+
+        msg = EmailMessage()
+        msg['Subject'] = str(title or 'ok-script Notification')
+        msg['From'] = str(sender or self.default_sender)
+        msg['To'] = self.default_recipient
+        msg.set_content(str(message or ''))
+        self._attach_images(msg, images)
+
+        # Secure default context (TLS 1.2+, certificate verification on).
+        # NOSONAR: SonarPython flags create_default_context() as S4423 false positive.
+        context = ssl.create_default_context()  # NOSONAR
+        try:
+            self._deliver(msg, context)
+            return True
+        except smtplib.SMTPAuthenticationError as e:
+            logger.error('SMTP authentication failed', e)
+            return False
+        except smtplib.SMTPConnectError as e:
+            logger.error('SMTP connection failed', e)
+            return False
+        except Exception as e:
+            logger.error('SMTP notification failed', e)
+            return False
+
+    def _deliver(self, msg, context):
+        """Connect to the SMTP server and send the message."""
+        if self.use_tls and self.port == 465:
+            server = smtplib.SMTP_SSL(self.host, self.port, timeout=30, context=context)
+        else:
+            server = smtplib.SMTP(self.host, self.port, timeout=30)
+        with server:
+            server.ehlo()
+            if self.use_tls and self.port != 465:
+                server.starttls(context=context)
+                server.ehlo()
+            if self.username:
+                server.login(self.username, self.password)
+            server.send_message(msg)
+
+    def _attach_images(self, msg, images):
+        """Attach notification images to the message, skipping frames that fail to encode."""
+        for index, frame in enumerate(images or []):
+            try:
+                msg.add_attachment(
+                    _png_bytes(frame),
+                    maintype='image', subtype='png',
+                    filename=f'notification_{index + 1}.png')
+            except Exception as e:
+                logger.error('SMTP attachment encoding failed', e)

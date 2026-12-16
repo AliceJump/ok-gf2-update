@@ -6,7 +6,11 @@ import win32gui
 
 from ok.device.capture_methods.base import BaseCaptureMethod
 from ok.device.interaction_methods.base import BaseInteraction
-from ok.device.interaction_methods.keys import vk_key_dict
+from ok.device.interaction_methods.drag import perform_drag
+from ok.device.interaction_methods.keys import (
+    vk_key_dict, is_mouse_button, get_mouse_button,
+    XBUTTON1, MK_XBUTTON1, MK_XBUTTON2, WM_XBUTTONDOWN, WM_XBUTTONUP
+)
 from ok.util.logger import Logger
 
 logger = Logger.get_logger(__name__)
@@ -20,6 +24,10 @@ class PostMessageInteraction(BaseInteraction):
         self.mouse_pos = (0, 0)
         self.lparam = 0x1e0001
         self._dynamic_target_hwnd = 0
+        # hwnds that have received WM_ACTIVATE since the window last changed
+        # foreground state; activation is only re-sent when this is stale.
+        self._activated_hwnds = ()
+        self.hwnd_window.visible_monitors.append(self)
 
     @property
     def hwnd(self):
@@ -27,6 +35,11 @@ class PostMessageInteraction(BaseInteraction):
             if win32gui.IsWindow(self._dynamic_target_hwnd):
                 return self._dynamic_target_hwnd
         return self.hwnd_window.top_hwnd if self.hwnd_window.top_hwnd else self.hwnd_window.hwnd
+
+    def on_visible(self, visible):
+        # Foreground state changed: the target may have processed a real
+        # WM_ACTIVATE(WA_INACTIVE), so activate again on the next input.
+        self._activated_hwnds = ()
 
     def send_key(self, key, down_time=0.01):
         super().send_key(key, down_time)
@@ -37,12 +50,27 @@ class PostMessageInteraction(BaseInteraction):
     def send_key_down(self, key, activate=True):
         if activate:
             self.try_activate()
+        if is_mouse_button(key):
+            btn = get_mouse_button(key)
+            mk = MK_XBUTTON1 if btn == XBUTTON1 else MK_XBUTTON2
+            wparam = win32api.MAKELONG(mk, btn)
+            pos = getattr(self, 'mouse_pos', (0, 0))
+            lparam = win32api.MAKELONG(int(pos[0]), int(pos[1]))
+            self.post(WM_XBUTTONDOWN, wparam, lparam)
+            return
         vk_code = self.get_key_by_str(key)
         lparam = self.make_lparam(vk_code, is_up=False)
         self.post(win32con.WM_KEYDOWN, vk_code, lparam)
 
     def send_key_up(self, key):
         # logger.debug(f'send_key_up {key}')
+        if is_mouse_button(key):
+            btn = get_mouse_button(key)
+            wparam = win32api.MAKELONG(0, btn)
+            pos = getattr(self, 'mouse_pos', (0, 0))
+            lparam = win32api.MAKELONG(int(pos[0]), int(pos[1]))
+            self.post(WM_XBUTTONUP, wparam, lparam)
+            return
         vk_code = self.get_key_by_str(key)
         lparam = self.make_lparam(vk_code, is_up=True)
         self.post(win32con.WM_KEYUP, vk_code, lparam)
@@ -96,31 +124,13 @@ class PostMessageInteraction(BaseInteraction):
         except Exception as e:
             logger.error(f'PostMessage error {hwnd}: {e}')
 
-    def swipe(self, x1, y1, x2, y2, duration=3, settle_time=0):
-        # Move the mouse to the start point (x1, y1)
-        self.move(x1, y1)
-        time.sleep(0.1)  # Pause for a moment
-
-        # Press the left mouse button down
-        self.mouse_down(x1, y1)
-
-        # Calculate the relative movement (dx, dy)
-        dx = x2 - x1
-        dy = y2 - y1
-
-        # Calculate the number of steps
-        steps = int(duration / 100)  # 100 steps per second
-
-        # Calculate the step size
-        step_dx = dx / steps
-        step_dy = dy / steps
-
-        # Move the mouse to the end point (x2, y2) in small steps
-        for i in range(steps):
-            self.move(x1 + int(i * step_dx), y1 + int(i * step_dy), down_btn=win32con.MK_LBUTTON)
-            time.sleep(0.01)  # Sleep for 10ms
-        # Release the left mouse button
-        self.mouse_up()
+    def swipe(self, x1, y1, x2, y2, duration=500, settle_time=0):
+        """Drag with the left button; duration in milliseconds. See interaction_methods.drag."""
+        perform_drag(x1, y1, x2, y2, duration / 1000, settle_time=settle_time,
+                     move=lambda x, y: self.move(x, y),
+                     move_held=lambda x, y: self.move(x, y, down_btn=win32con.MK_LBUTTON),
+                     down=lambda x, y: self.mouse_down(x, y),
+                     up=lambda x, y: self.mouse_up())
 
     def activate(self, hwnd=None):
         self.post(win32con.WM_ACTIVATE, win32con.WA_ACTIVE, 0, hwnd=hwnd)
@@ -128,13 +138,15 @@ class PostMessageInteraction(BaseInteraction):
     def deactivate(self, hwnd=None):
         self.post(win32con.WM_ACTIVATE, win32con.WA_INACTIVE, 0, hwnd=hwnd)
 
-    def try_activate(self):
+    def try_activate(self, force=False):
         base_hwnd = self.hwnd_window.hwnd
         current_hwnd = self.hwnd
-
-        self.activate(base_hwnd)
-        if current_hwnd != base_hwnd:
-            self.activate(current_hwnd)
+        hwnds = (base_hwnd,) if current_hwnd == base_hwnd else (base_hwnd, current_hwnd)
+        if not force and hwnds == self._activated_hwnds:
+            return
+        for hwnd in hwnds:
+            self.activate(hwnd)
+        self._activated_hwnds = hwnds
 
     def click(self, x=-1, y=-1, move_back=False, name=None, down_time=0.01, move=True, key="left"):
         super().click(x, y, name=name)
@@ -183,7 +195,8 @@ class PostMessageInteraction(BaseInteraction):
         self.post(action, btn, long_position)
 
     def update_mouse_pos(self, x, y, activate=True):
-        self.try_activate()
+        if activate:
+            self.try_activate()
 
         base_hwnd = self.hwnd_window.top_hwnd if self.hwnd_window.top_hwnd else self.hwnd_window.hwnd
 
@@ -215,6 +228,9 @@ class PostMessageInteraction(BaseInteraction):
             self._dynamic_target_hwnd = target_hwnd
 
             local_x, local_y = win32gui.ScreenToClient(target_hwnd, (abs_x, abs_y))
+            # Button messages must use the same target-client coordinates as
+            # the preceding move, including when a child window is selected.
+            self.mouse_pos = (local_x, local_y)
 
             hwnd_descriptions = []
             for index, hwnd_info in enumerate(hwnds):
@@ -233,7 +249,8 @@ class PostMessageInteraction(BaseInteraction):
         except Exception as e:
             logger.error(f'update_mouse_pos conversion error targeting {base_hwnd}', e)
             self._dynamic_target_hwnd = base_hwnd
-            return win32api.MAKELONG(int(x), int(y))
+            self.mouse_pos = (int(x), int(y))
+            return win32api.MAKELONG(*self.mouse_pos)
 
     def mouse_up(self, key="left"):
         if key == "left":
